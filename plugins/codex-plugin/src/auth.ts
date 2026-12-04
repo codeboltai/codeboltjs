@@ -6,6 +6,7 @@
  * UNOFFICIAL and may change. Keep this file in sync with pi-mono upstream.
  */
 
+import { createInterface } from 'node:readline';
 import { spawn } from 'node:child_process';
 import * as crypto from 'node:crypto';
 import * as fs from 'node:fs';
@@ -526,20 +527,92 @@ export async function runLoginFlow(
     return beginLoginFlow(log, notifyChat).completion;
 }
 
-/**
- * Returns a valid (non-expired) credential bundle, running the OAuth flow
- * or refreshing as needed. Safe to call on every request.
- */
-export async function getValidCredentials(
-    notifyChat?: LoginNotifier
-): Promise<OAuthCredentials> {
-    const SLACK_MS = 60 * 1000;
-    let creds = loadCredentials();
+export type ProviderCredentials = Pick<OAuthCredentials, 'access_token' | 'account_id'> & {
+    source?: 'cli';
+};
 
-    if (!creds) {
-        creds = await beginLoginFlow(console.log, notifyChat).completion;
-    } else if (creds.expires_at - SLACK_MS < Date.now()) {
-        creds = await refreshAccessToken(creds);
+// Ask Codex to resolve its own credential store and rotate its own tokens.
+function readCliSession(refreshToken: boolean): Promise<ProviderCredentials | null> {
+    return new Promise((resolve) => {
+        const child = spawn('codex', ['app-server'], { stdio: ['pipe', 'pipe', 'ignore'], windowsHide: true });
+        const lines = createInterface({ input: child.stdout });
+        const timeout = setTimeout(() => finish(null), 10000);
+        let finished = false;
+        function finish(credentials: ProviderCredentials | null) {
+            if (finished) return;
+            finished = true;
+            clearTimeout(timeout);
+            lines.close();
+            child.stdin.end();
+            child.kill();
+            resolve(credentials);
+        }
+        child.once('error', () => finish(null));
+        child.once('close', () => finish(null));
+        child.stdin.on('error', () => finish(null));
+        function send(message: object) {
+            child.stdin.write(JSON.stringify(message) + '\n');
+        }
+        lines.on('line', (line) => {
+            try {
+                const message = JSON.parse(line);
+                if (message.id === 1 && message.result) {
+                    send({ method: 'initialized' });
+                    send({ id: 2, method: 'getAuthStatus', params: { includeToken: true, refreshToken } });
+                } else if (message.id === 2) {
+                    const status = message.result;
+                    if (status?.authMethod !== 'chatgpt' || !status.authToken) return finish(null);
+                    finish({ source: 'cli', access_token: status.authToken, account_id: extractAccountId(status.authToken) });
+                } else if (message.id === 1) {
+                    finish(null);
+                }
+            } catch {
+                finish(null);
+            }
+        });
+        send({ id: 1, method: 'initialize', params: { clientInfo: { name: 'codebolt', version: '1' } } });
+    });
+}
+
+const pendingCliSessions = new Map<boolean, Promise<ProviderCredentials | null>>();
+
+function getCliSession(refreshToken = false): Promise<ProviderCredentials | null> {
+    const existing = pendingCliSessions.get(refreshToken);
+    if (existing) return existing;
+    const pending = readCliSession(refreshToken).finally(() => pendingCliSessions.delete(refreshToken));
+    pendingCliSessions.set(refreshToken, pending);
+    return pending;
+}
+
+async function getPluginCredentials(): Promise<OAuthCredentials | null> {
+    const creds = loadCredentials();
+    if (creds && creds.expires_at - 60000 < Date.now()) {
+        try {
+            return await refreshAccessToken(creds);
+        } catch {
+            return null;
+        }
     }
     return creds;
+}
+
+export async function getSavedCredentials(): Promise<ProviderCredentials | null> {
+    return await getCliSession() ?? await getPluginCredentials();
+}
+
+export async function getValidCredentials(notifyChat?: LoginNotifier): Promise<ProviderCredentials> {
+    return await getSavedCredentials() ?? await beginLoginFlow(console.log, notifyChat).completion;
+}
+
+export async function recoverCredentials(
+    rejected: ProviderCredentials,
+    notifyChat?: LoginNotifier
+): Promise<ProviderCredentials> {
+    if (rejected.source === 'cli') {
+        const renewed = await getCliSession(true);
+        if (renewed && renewed.access_token !== rejected.access_token) return renewed;
+        return await getPluginCredentials() ?? await beginLoginFlow(console.log, notifyChat).completion;
+    }
+    if (loadCredentials()?.access_token === rejected.access_token) clearCredentials();
+    return getValidCredentials(notifyChat);
 }

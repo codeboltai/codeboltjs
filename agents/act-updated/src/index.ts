@@ -340,6 +340,7 @@ Specific markdown rules:
 const agent = createAgent({
   systemPrompt,
   enableLogging: true,
+  structuredToolResults: true,
 });
 
 codebolt.onMessage(async (reqMessage: FlatUserMessage) => {
