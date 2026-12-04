@@ -7,7 +7,8 @@
  * Auth:
  *   - OAuth (PKCE) against auth.openai.com, tokens stored in
  *     ~/.codebolt/plugins/codex-plugin/auth.json (see auth.ts).
- *   - On first request the browser flow is launched automatically.
+ *   - Reuse the Codex CLI ChatGPT session first, then saved plugin credentials.
+ *   - Launch browser login when neither session is available.
  *   - No API-key fallback. User cannot use an sk-… key with this plugin.
  *
  * ============================================================================
@@ -35,12 +36,11 @@ import * as path from 'node:path';
 import * as sdkModule from '@codebolt/plugin-sdk';
 import {
     beginLoginFlow,
-    clearCredentials,
+    getSavedCredentials,
     getValidCredentials,
-    loadCredentials,
+    recoverCredentials,
     ORIGINATOR,
-    refreshAccessToken,
-    type OAuthCredentials,
+    type ProviderCredentials,
 } from './auth';
 
 // =============================================================================
@@ -1260,27 +1260,8 @@ function buildHeaders(accessToken: string, accountId: string): Record<string, st
     };
 }
 
-async function getSavedCredentialsForDiscovery(): Promise<OAuthCredentials | null> {
-    const SLACK_MS = 60 * 1000;
-    const creds = loadCredentials();
-    if (!creds) return null;
-
-    if (creds.expires_at - SLACK_MS >= Date.now()) {
-        return creds;
-    }
-
-    try {
-        return await refreshAccessToken(creds);
-    } catch (error: any) {
-        console.warn(
-            `[CodexPlugin] Saved credentials could not be refreshed for startup model discovery: ${error?.message || error}`
-        );
-        return null;
-    }
-}
-
 async function fetchDynamicModelsWithCredentials(
-    creds: OAuthCredentials
+    creds: ProviderCredentials
 ): Promise<ModelMetadata[]> {
     const res = await fetch(CODEX_MODELS_URL, {
         headers: {
@@ -1339,7 +1320,7 @@ async function fetchDynamicModelsWithCredentials(
 async function registerProviderWithModels(): Promise<void> {
     let models: ModelMetadata[] = FALLBACK_MODELS;
     try {
-        const savedCreds = await getSavedCredentialsForDiscovery();
+        const savedCreds = await getSavedCredentials();
         if (savedCreds) {
             models = await fetchDynamicModelsWithCredentials(savedCreds);
             console.log(`[CodexPlugin] Loaded ${models.length} dynamic models`);
@@ -1386,10 +1367,9 @@ async function callCodex(
         let res = await doFetch();
 
         if (res.status === 401) {
-            console.warn('[CodexPlugin] 401 — clearing tokens and re-logging in');
+            console.warn('[CodexPlugin] 401 — retrying authentication');
             log.write('AUTH_401_RETRY');
-            clearCredentials();
-            creds = await getValidCredentials(notifyChat);
+            creds = await recoverCredentials(creds, notifyChat);
             res = await doFetch();
         }
 
@@ -1582,7 +1562,8 @@ plugin.onStart(async (ctx: any) => {
         console.log(`[CodexPlugin] loginRequest ${req.requestId}`);
         try {
             const wantsAuthUrl = req.options?.returnAuthUrl === true;
-            if (wantsAuthUrl && !loadCredentials()) {
+            const saved = await getSavedCredentials();
+            if (wantsAuthUrl && !saved) {
                 const flow = beginLoginFlow(console.log, notifyChat);
                 flow.completion
                     .then(async () => {
@@ -1605,7 +1586,7 @@ plugin.onStart(async (ctx: any) => {
                 return;
             }
 
-            const creds = await getValidCredentials(notifyChat);
+            const creds = saved ?? await beginLoginFlow(console.log, notifyChat).completion;
             await registerProviderWithModels();
             console.log('[CodexPlugin] Login successful via UI trigger');
             llmProvider.sendReply(req.requestId, { authenticated: true, account_id: creds.account_id }, true);
